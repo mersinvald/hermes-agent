@@ -114,12 +114,24 @@ def headers(principal=OWNER, concierge="synthetic"):
 
 
 @asynccontextmanager
-async def service(monkeypatch, tmp_path, *, models=None, resolver=None):
+async def service(
+    monkeypatch,
+    tmp_path,
+    *,
+    models=None,
+    resolver=None,
+    inspector_model_names=(),
+    inspector_provider_names=(),
+):
     native = setup(monkeypatch, tmp_path)
     runner, old, db, store, entry, source, adapter = native
     old.stop_command_recovery()
     del runner.conversation_ingress
     runner.config.pwa_http = config_for(source, models)
+    if inspector_model_names:
+        runner.config.pwa_http["inspector_model_names"] = list(inspector_model_names)
+    if inspector_provider_names:
+        runner.config.pwa_http["inspector_provider_names"] = list(inspector_provider_names)
     if resolver is not None:
         runner._resolve_managed_model_provider = resolver
     runner._running = True

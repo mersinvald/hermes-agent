@@ -11,15 +11,21 @@ import pytest
 
 from agent.native_execution_context import NativeExecutionOrigin, native_execution_scope
 from agent.conversation_loop import run_conversation as _real_loop
+from gateway.config import Platform
+from gateway.pwa_config import PwaHttpConfig
+from gateway.session import SessionSource
 from hermes_cli.lifecycle import invoke_hook
 from hermes_state_events import timestamp
-from tests.gateway.test_pwa_http import service, model_config
+from tests.gateway.test_pwa_http import config_for, service, model_config
 from tests.gateway.test_pwa_inspector import get
 from tests.run_agent.test_run_agent import (
     agent as agent,  # Re-export the shared pytest fixture.
     TestRunConversation as _ConversationHarness,
     _mock_response,
 )
+
+
+OBSERVED_MODEL = "Qwen4-35B-A3B Uncensored"
 
 
 def scope(server, root, execution):
@@ -216,17 +222,15 @@ async def test_normal_agent_loop_captures_real_hook_usage_and_actual_route(
     agent,  # noqa: F811 - shared pytest fixture
     origin,
 ):
-    async with service(monkeypatch, tmp_path, models=model_config()) as (
-        server,
-        client,
-        native,
-    ):
+    async with service(
+        monkeypatch,
+        tmp_path,
+        models=model_config(),
+        inspector_model_names=(OBSERVED_MODEL,),
+        inspector_provider_names=("custom",),
+    ) as (server, client, native):
         db, root = native[2], native[4].session_id
-        server.ownership.config = replace(
-            server.ownership.config,
-            inspector_model_names=("Qwen/Qwen3.8-27B-262k",),
-            inspector_provider_names=("custom",),
-        )
+        start = time.time() - 1
         db.native_execution_open(
             root, "normal-turn", server.ingress._command_owner, origin=origin
         )
@@ -239,7 +243,7 @@ async def test_normal_agent_loop_captures_real_hook_usage_and_actual_route(
             content="PRIVATE ANSWER",
             usage={"prompt_tokens": 19, "completion_tokens": 5, "total_tokens": 24},
         )
-        response.model = "Qwen/Qwen3.8-27B-262k"
+        response.model = OBSERVED_MODEL
         agent.client.chat.completions.create.return_value = response
         with (
             scope(server, root, "normal-turn"),
@@ -263,10 +267,12 @@ async def test_normal_agent_loop_captures_real_hook_usage_and_actual_route(
             and call["output_tokens"] == 5
         )
         assert call["requested_model"] == "upstream/daily"
-        assert (
-            call["actual_model"] == "Qwen/Qwen3.8-27B-262k"
-            and call["provider"] == "custom"
-        )
+        assert call["actual_model"] == OBSERVED_MODEL and call["provider"] == "custom"
+        query = urlencode({"from": timestamp(start), "to": timestamp(time.time())})
+        metrics = await get(client, "/v1/pwa/inspector/execution-metrics?" + query)
+        (group,) = metrics["rows"][0]["models"]
+        assert group["actual_model"] == OBSERVED_MODEL
+        assert group["task_refs"] == [task]
         assert "PRIVATE" not in json.dumps(facts)
 
 
@@ -429,23 +435,66 @@ async def test_admin_facts_withhold_foreign_usage_and_collapse_private_named_gro
         assert row["models"][0]["call_count"] == 2
 
 
-@pytest.mark.parametrize(
-    "bad", [True, ["bad model"], ["x" * 201], ["duplicate", "duplicate"]]
-)
-def test_observed_model_vocabulary_rejects_unreviewed_shape(bad):
-    from gateway.pwa_config import PwaHttpConfig
-    from tests.gateway.test_pwa_http import config_for
-    from gateway.session import SessionSource
-    from gateway.config import Platform
-
-    raw = config_for(
+@pytest.fixture
+def observed_vocabulary_config():
+    return config_for(
         SessionSource(
             platform=Platform.TELEGRAM, chat_id="test", chat_type="dm", user_id="test"
         )
     )
-    raw["inspector_model_names"] = bad
-    with pytest.raises(ValueError):
-        PwaHttpConfig.from_dict(raw)
+
+
+def test_observed_model_vocabulary_accepts_spaces_and_binds_fingerprint(
+    observed_vocabulary_config,
+):
+    names = [
+        OBSERVED_MODEL,
+        "qwen/qwen4-35b-a3b",
+        "A",
+        "Model A B",
+        "A " + "x" * 198,
+        "A._/:+- B._/:+-",
+    ]
+    raw = dict(observed_vocabulary_config, inspector_model_names=names)
+    config = PwaHttpConfig.from_dict(raw)
+    assert config.inspector_model_names == tuple(names)
+    assert config.fingerprint == PwaHttpConfig.from_dict(raw).fingerprint
+    raw["inspector_model_names"] = [OBSERVED_MODEL.replace(" ", ""), *names[1:]]
+    assert config.fingerprint != PwaHttpConfig.from_dict(raw).fingerprint
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("inspector_model_names", True),
+        ("inspector_model_names", [True]),
+        ("inspector_model_names", [""]),
+        ("inspector_model_names", [" Qwen4"]),
+        ("inspector_model_names", ["Qwen4 "]),
+        ("inspector_model_names", ["Qwen4  Uncensored"]),
+        ("inspector_model_names", ["Qwen4\tUncensored"]),
+        ("inspector_model_names", ["Qwen4\nUncensored"]),
+        ("inspector_model_names", ["Qwen4\n"]),
+        ("inspector_model_names", ["Qwen4\rUncensored"]),
+        ("inspector_model_names", ["Qwen4\0Uncensored"]),
+        ("inspector_model_names", ["Qwen4\u00a0Uncensored"]),
+        ("inspector_model_names", ["bad;model"]),
+        ("inspector_model_names", ['bad"model']),
+        ("inspector_model_names", ["bad'model"]),
+        ("inspector_model_names", ["A " + "x" * 199]),
+        ("inspector_model_names", ["x" * 201]),
+        ("inspector_model_names", [OBSERVED_MODEL, OBSERVED_MODEL]),
+        ("inspector_model_names", [f"Model {n}" for n in range(101)]),
+        ("inspector_provider_names", ["bad provider"]),
+        ("inspector_provider_names", ["x" * 129]),
+    ],
+)
+def test_observed_vocabulary_rejects_unreviewed_shape(
+    observed_vocabulary_config, field, bad
+):
+    observed_vocabulary_config[field] = bad
+    with pytest.raises(ValueError, match="invalid native inspector observed vocabulary"):
+        PwaHttpConfig.from_dict(observed_vocabulary_config)
 
 
 @pytest.mark.asyncio

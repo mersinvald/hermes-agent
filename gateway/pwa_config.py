@@ -328,12 +328,26 @@ class PwaHttpConfig:
             else None
         )
         observed = {}
-        for field_name in ("inspector_model_names", "inspector_provider_names"):
+        for field_name, max_length, pattern in (
+            (
+                "inspector_model_names",
+                200,
+                r"[A-Za-z0-9][A-Za-z0-9_./:+-]*(?: [A-Za-z0-9_./:+-]+)*",
+            ),
+            ("inspector_provider_names", 128, r"[A-Za-z0-9][A-Za-z0-9_./:+-]{0,199}"),
+        ):
             values = raw.get(field_name, [])
-            if not isinstance(values, list) or len(values) > 100 or any(
-                not isinstance(value, str) or (field_name == "inspector_provider_names" and len(value) > 128) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:+-]{0,199}", value)
-                for value in values
-            ) or len(set(values)) != len(values):
+            if (
+                not isinstance(values, list)
+                or len(values) > 100
+                or any(
+                    not isinstance(value, str)
+                    or len(value) > max_length
+                    or not re.fullmatch(pattern, value)
+                    for value in values
+                )
+                or len(set(values)) != len(values)
+            ):
                 raise ValueError("invalid native inspector observed vocabulary")
             observed[field_name] = tuple(values)
         owners = raw["bindings"]
