@@ -23,7 +23,7 @@ from agent.conversation_loop import run_conversation as _real_loop
 from hermes_cli import plugins as plugin_manager
 from tests.gateway.test_pwa_http import service, model_config
 from tests.gateway.test_pwa_inspector import get
-from tests.gateway.test_pwa_inspector_facts import scope
+from tests.gateway.test_pwa_inspector_facts import OBSERVED_MODEL, scope
 from tests.plugins.test_langfuse_native_sdk import CaptureOTLP
 from tests.run_agent.test_run_agent import (
     agent as agent,  # Re-export the shared pytest fixture.
@@ -94,11 +94,13 @@ async def test_actual_runner_finishes_and_exports_native_sdk(
     monkeypatch.setattr(plugin_manager, "get_plugin_manager", lambda: manager)
     monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
     try:
-        async with service(monkeypatch, tmp_path, models=model_config()) as (
-            server,
-            http,
-            native,
-        ):
+        async with service(
+            monkeypatch,
+            tmp_path,
+            models=model_config(),
+            inspector_model_names=(OBSERVED_MODEL,),
+            inspector_provider_names=("custom",),
+        ) as (server, http, native):
             db, root = native[2], native[4].session_id
             config = server.ownership.config
             server.ownership.config = replace(
@@ -106,8 +108,6 @@ async def test_actual_runner_finishes_and_exports_native_sdk(
                 bindings=(
                     replace(config.bindings[0], observation_actor="synthetic-owner"),
                 ),
-                inspector_model_names=("Qwen/Qwen3.8-27B-262k",),
-                inspector_provider_names=("custom",),
             )
             db.native_execution_open(
                 root, "normal-sdk-turn", server.ingress._command_owner, origin=origin
@@ -121,7 +121,7 @@ async def test_actual_runner_finishes_and_exports_native_sdk(
                 content="PRIVATE ANSWER",
                 usage={"prompt_tokens": 19, "completion_tokens": 5, "total_tokens": 24},
             )
-            response.model = "Qwen/Qwen3.8-27B-262k"
+            response.model = OBSERVED_MODEL
             agent.client.chat.completions.create.return_value = response
             with (
                 scope(server, root, "normal-sdk-turn"),
@@ -156,6 +156,10 @@ async def test_actual_runner_finishes_and_exports_native_sdk(
             }
             assert attributes["langfuse.observation.type"] == "generation"
             assert attributes["user.id"] == "synthetic-owner"
+            assert attributes["langfuse.observation.model.name"] == OBSERVED_MODEL
+            assert (
+                attributes["langfuse.observation.metadata.actual_model"] == OBSERVED_MODEL
+            )
             usage = json.loads(attributes["langfuse.observation.usage_details"])
             assert usage["input"] == 19 and usage["output"] == 5
             task = (await get(http, "/v1/pwa/inspector/tasks"))["rows"][0]["task_ref"]
@@ -173,6 +177,6 @@ async def test_actual_runner_finishes_and_exports_native_sdk(
             assert captured_call["observation_id"] == generations[0].span_id.hex()
             assert call["trace_ref"].startswith("d_")
             assert call["observation_ref"].startswith("d_")
-            assert call["actual_model"] == "Qwen/Qwen3.8-27B-262k"
+            assert call["actual_model"] == OBSERVED_MODEL
     finally:
         client.shutdown()
